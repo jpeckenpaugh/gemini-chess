@@ -1437,6 +1437,8 @@ export function initWizardChess() {
     let selectedSquare = null;
     let validMoves = [];
     let isAnimatingMove = false;
+    let wizardDemoActive = false;
+    let wizardDemoTimer = null;
     let gameOver = false;
     let capturedByWhite = 0;
     let capturedByBlack = 0;
