@@ -2878,6 +2878,21 @@ export function initWizardChess() {
       } catch (error) {}
     }
 
+    function demoHasInsufficientMaterial() {
+      const pieces = [];
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          const piece = boardState[r][c];
+          if (piece && piece.type !== 'king') pieces.push(piece);
+        }
+      }
+      if (pieces.length === 0) return true;
+      if (pieces.length === 1 && (pieces[0].type === 'bishop' || pieces[0].type === 'knight')) {
+        return true;
+      }
+      return false;
+    }
+
     function chooseDemoMove(color) {
       const legalMoves = getAllLegalMoves(color);
       if (legalMoves.length === 0) return null;
@@ -2946,6 +2961,15 @@ export function initWizardChess() {
       const tick = () => {
         if (!wizardDemoActive) return;
         const state = window.wizardChess.getState();
+        if (demoHasInsufficientMaterial()) {
+          stopWizardDemo("insufficient-material", false);
+          emitGeminiChessEvent("gameover", {
+            label: "Draw — insufficient material.",
+            reason: "insufficient-material",
+            moveCount: state.moveHistoryCount,
+          });
+          return;
+        }
         if (state.gameOver) {
           wizardDemoActive = false;
           wizardDemoTimer = null;
