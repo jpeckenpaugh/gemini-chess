@@ -354,6 +354,7 @@ export default function App() {
 
             <button
               type="button"
+              id="btn-enter-sanctum"
               className="title-screen-start-btn"
               onClick={handleStartGame}
             >

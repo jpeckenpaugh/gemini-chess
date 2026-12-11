@@ -1439,6 +1439,9 @@ export function initWizardChess() {
     let isAnimatingMove = false;
     let wizardDemoActive = false;
     let wizardDemoTimer = null;
+    let wizardDemoMovesWithoutCapture = 0;
+    let wizardDemoLastCaptureCount = 0;
+    let wizardDemoLastMoveCount = 0;
     let gameOver = false;
     let capturedByWhite = 0;
     let capturedByBlack = 0;
@@ -2875,11 +2878,50 @@ export function initWizardChess() {
       } catch (error) {}
     }
 
+    function chooseDemoMove(color) {
+      const legalMoves = getAllLegalMoves(color);
+      if (legalMoves.length === 0) return null;
+
+      // Takeover rule: always prefer an available capture. Pick the most
+      // valuable target so the demo does not just flail at random legal moves.
+      const captures = legalMoves.filter((m) => {
+        const target = boardState[m.toR][m.toC];
+        return Boolean(m.capture || target);
+      });
+      if (captures.length > 0) {
+        let bestCapture = null;
+        let bestValue = -1;
+        for (const move of captures) {
+          const target = boardState[move.toR][move.toC];
+          const value = target ? PIECE_VALUES[target.type] || 0 : 0;
+          if (value > bestValue || (value === bestValue && Math.random() < 0.5)) {
+            bestValue = value;
+            bestCapture = move;
+          }
+        }
+        return bestCapture || captures[0];
+      }
+
+      return chooseSmartAIMove(color);
+    }
+
+    function triggerDemoMove() {
+      if (isAnimatingMove || gameOver) return false;
+      const chosen = chooseDemoMove(currentTurn);
+      if (!chosen) return false;
+      return executeChessMove(chosen.fromR, chosen.fromC, chosen.toR, chosen.toC);
+    }
+
     function startWizardDemo() {
       if (wizardDemoActive) return true;
       if (!window.wizardChess || typeof window.wizardChess.getState !== "function") {
         return false;
       }
+
+      // Dismiss the Wizard Chess 3D title screen exactly as a player would.
+      const enterButton = document.getElementById("btn-enter-sanctum");
+      if (enterButton) enterButton.click();
+
       if (gameOver) {
         resetChessBoard(true, true);
       }
@@ -2888,6 +2930,12 @@ export function initWizardChess() {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      const initial = window.wizardChess.getState();
+      wizardDemoLastCaptureCount =
+        (initial.capturedByWhite || 0) + (initial.capturedByBlack || 0);
+      wizardDemoLastMoveCount = initial.moveHistoryCount || 0;
+      wizardDemoMovesWithoutCapture = 0;
+
       emitGeminiChessEvent("state", {
         demo: true,
         currentTurn,
@@ -2918,17 +2966,43 @@ export function initWizardChess() {
           }
           return;
         }
+
+        // Count completed moves without a capture. Ten quiet plies means the
+        // takeover has stopped making progress; hand control back as a draw.
         if (!state.isAnimatingMove && !state.preMoveHighlightActive) {
-          triggerAIMoveNow();
+          const captureCount =
+            (state.capturedByWhite || 0) + (state.capturedByBlack || 0);
+          const moveDelta = state.moveHistoryCount - wizardDemoLastMoveCount;
+          if (moveDelta > 0) {
+            if (captureCount > wizardDemoLastCaptureCount) {
+              wizardDemoMovesWithoutCapture = 0;
+            } else {
+              wizardDemoMovesWithoutCapture += moveDelta;
+            }
+            wizardDemoLastCaptureCount = captureCount;
+            wizardDemoLastMoveCount = state.moveHistoryCount;
+          }
+          if (wizardDemoMovesWithoutCapture >= 10) {
+            stopWizardDemo("capture-drought", false);
+            emitGeminiChessEvent("gameover", {
+              label: "Stalemate — no captures in 10 moves.",
+              reason: "capture-drought",
+              moveCount: state.moveHistoryCount,
+            });
+            return;
+          }
+
+          // Pace the demo: one move, then a visible pause before the next.
+          triggerDemoMove();
         }
-        wizardDemoTimer = window.setTimeout(tick, 900);
+        wizardDemoTimer = window.setTimeout(tick, 2200);
       };
 
       tick();
       return true;
     }
 
-    function stopWizardDemo(reason = "api") {
+    function stopWizardDemo(reason = "api", resumeAI = true) {
       wizardDemoActive = false;
       if (wizardDemoTimer) {
         window.clearTimeout(wizardDemoTimer);
@@ -2941,7 +3015,7 @@ export function initWizardChess() {
         playerColor,
         moveCount: moveHistory.length,
       });
-      maybeScheduleAIMove();
+      if (resumeAI) maybeScheduleAIMove();
       return true;
     }
 
