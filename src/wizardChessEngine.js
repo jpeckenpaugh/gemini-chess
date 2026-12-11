@@ -2835,6 +2835,7 @@ export function initWizardChess() {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      if (wizardDemoActive) return;
       if (gameOver || isAnimatingMove || preMoveHighlightTask) return;
       if (scriptedGameActive) return;
       if (gameMode !== 'single' || !aiAutoPlay) return;
@@ -2854,6 +2855,92 @@ export function initWizardChess() {
           }
         }, 540);
       }
+    }
+
+    function emitGeminiChessEvent(type, extra = {}) {
+      try {
+        if (
+          typeof window !== "undefined" &&
+          typeof window.dispatchEvent === "function" &&
+          typeof CustomEvent === "function"
+        ) {
+          window.dispatchEvent(
+            new CustomEvent("geminiChess:event", {
+              detail: { v: 1, type, ...extra },
+            }),
+          );
+        }
+      } catch (error) {}
+    }
+
+    function startWizardDemo() {
+      if (wizardDemoActive) return true;
+      if (!window.wizardChess || typeof window.wizardChess.getState !== "function") {
+        return false;
+      }
+      if (gameOver) {
+        resetChessBoard(true, true);
+      }
+      wizardDemoActive = true;
+      if (aiTimer) {
+        clearTimeout(aiTimer);
+        aiTimer = null;
+      }
+      emitGeminiChessEvent("state", {
+        demo: true,
+        currentTurn,
+        playerColor,
+        moveCount: moveHistory.length,
+      });
+
+      const tick = () => {
+        if (!wizardDemoActive) return;
+        const state = window.wizardChess.getState();
+        if (state.gameOver) {
+          wizardDemoActive = false;
+          wizardDemoTimer = null;
+          const defeated = state.checkmateState?.defeatedColor || null;
+          const winner = defeated ? (defeated === "w" ? "b" : "w") : null;
+          if (winner) {
+            emitGeminiChessEvent(winner === state.playerColor ? "win" : "lose", {
+              winner,
+              playerColor: state.playerColor,
+              moveCount: state.moveHistoryCount,
+              label: `${winner === "w" ? "White" : "Black"} wins`,
+            });
+          } else {
+            emitGeminiChessEvent("gameover", {
+              label: "Draw",
+              moveCount: state.moveHistoryCount,
+            });
+          }
+          return;
+        }
+        if (!state.isAnimatingMove && !state.preMoveHighlightActive) {
+          triggerAIMoveNow();
+        }
+        wizardDemoTimer = window.setTimeout(tick, 900);
+      };
+
+      tick();
+      return true;
+    }
+
+    function stopWizardDemo(reason = "api") {
+      wizardDemoActive = false;
+      if (wizardDemoTimer) {
+        window.clearTimeout(wizardDemoTimer);
+        wizardDemoTimer = null;
+      }
+      emitGeminiChessEvent("state", {
+        demo: false,
+        reason,
+        currentTurn,
+        playerColor,
+        moveCount: moveHistory.length,
+      });
+      maybeScheduleAIMove();
+      return true;
     }
 
     // =========================================================================
@@ -4709,6 +4796,20 @@ export function initWizardChess() {
         });
         return res.json();
       }
+    };
+
+    window.wizardChess.control = {
+      getState: () => ({
+        ...window.wizardChess.getState(),
+        demo: wizardDemoActive,
+      }),
+      startDemo: () => startWizardDemo(),
+      stopDemo: (reason) => stopWizardDemo(reason),
+      restart: () => {
+        stopWizardDemo("restart");
+        resetChessBoard(true, true);
+        return true;
+      },
     };
 
     window.wizardChess.stepBy = (seconds, steps = 24) => {
