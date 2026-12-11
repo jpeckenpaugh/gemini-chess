@@ -1,4 +1,5 @@
 // Wizard Chess Audio Synthesizer (Web Audio API)
+import dialogueManifest from './dialogueManifest.json';
 // Procedural sound design: Stone slides, physical melee impact, stone shattering, piece selection, check warning, checkmate fanfare.
 
 class WizardChessAudioEngine {
@@ -457,9 +458,7 @@ class WizardChessAudioEngine {
     if (this.isMuted || !this.initContext() || !this.ctx || !this.masterGain) return;
 
     try {
-      const manifestRes = await fetch('/src/dialogueManifest.json');
-      if (!manifestRes.ok) return;
-      const manifest = await manifestRes.json();
+      const manifest = dialogueManifest as unknown as Record<string, any>;
       const voiceSetKey = this.getVoiceSet(color);
       const teamData = manifest[voiceSetKey] || manifest[color] || manifest.w;
       if (!teamData) return;
