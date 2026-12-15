@@ -28,5 +28,11 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Run tactical suite
+        run: npm run test:tactics
+
+      - name: Run benchmark smoke matches
+        run: npm run bench:smoke
+
       - name: Build
         run: npm run build

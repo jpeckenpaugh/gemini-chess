@@ -33,9 +33,17 @@ with Gemini TTS tooling.
 - **Playable chess rules.** Legal move generation with square highlighting,
   castling, queen promotion, check/checkmate detection, move history, and
   captured-piece trays.
-- **Heuristic AI opponent.** One-ply move scoring over material, center control,
-  pawn advancement, check pressure, and recapture risk, with automatic or
-  on-demand AI turns.
+- **Three opponent strengths.** **Classic** is the original one-ply heuristic over
+  material, center control, pawn advancement, check pressure, and recapture risk
+  (default). **Quick** runs a deterministic two-ply alpha-beta search. **Deep**
+  runs iterative deepening up to four plies with move ordering and a bounded
+  transposition table in a dedicated Web Worker, with stale-result cancellation
+  and a Classic fallback if the worker fails. Gameplay uses local search only;
+  Gemini is used for optional dialogue generation.
+- **Explainable AI.** A dismissible **Why this move?** panel shows the selected
+  move, score perspective, completed depth, visited nodes, cutoffs, cache hits,
+  and the predicted principal variation from actual search data (or the Classic
+  heuristic terms when Classic is selected).
 - **Voice-acted dialogue.** 32 pre-baked lines across British and American voice
   sets, RASP Rust/WASM pitch-formant modulation, and offline Kokoro or Gemini TTS
   bake scripts.
@@ -50,9 +58,12 @@ npm run dev        # http://localhost:3000
 Run the checks:
 
 ```sh
-npm test           # HUD contract + GLB asset validation
-npm run lint       # TypeScript typecheck
-npm run build      # production bundle
+npm test               # rules, search, HUD, AI UI, tactics and GLB asset checks
+npm run test:tactics   # curated tactical suite only
+npm run bench:smoke    # fast deterministic legality/replay smoke matches
+npm run lint           # TypeScript typecheck
+npm run build          # production bundle
+npm run bench:tournament  # full tactical eval + 100-game B-vs-E tournament (~4 min)
 ```
 
 `GEMINI_API_KEY` is only needed for the `/api/dialogue/bake` TTS endpoint; the
@@ -63,20 +74,49 @@ game ships with pre-baked dialogue.
 | Doc | Contents |
 | --- | --- |
 | [Setup & deployment](docs/setup.md) | local development, `GEMINI_API_KEY`, Docker Compose, configuration |
+| [Walkthrough & AI notes](docs/walkthrough.md) | five-minute walkthrough, mode comparison, architecture, benchmark reproduction, limitations |
+| [Benchmark results](benchmarks/results.md) | measured tactical accuracy and headless tournament results with manifest |
 | [Default config](config/default.toml) | server host/port and Gemini model defaults |
 
 ## Project layout
 
 ```
 src/         React shell, Three.js game engine, Web Audio and dialogue playback
+  chessRules.js     headless immutable rules (FEN/UCI, legal moves, perft)
+  chessClassic.js   seeded original one-ply heuristic policy
+  chessSearch.js    reference/alpha-beta search, TT, quiescence, evaluation
+  aiWorker.js       Web Worker entry for Quick/Deep search
+  aiModes.js        Classic/Quick/Deep presets shared by engine and tests
 public/      base64 GLB models, pre-baked WAV/WebA dialogue, RASP WASM
-scripts/     Gemini TTS and Kokoro dialogue bakers
+scripts/     Gemini TTS and Kokoro dialogue bakers, headless bench harness
+benchmarks/  tactical fixtures, results, and reproduction notes
 config/      server and Gemini model defaults (default.toml)
 docker/      production image and Compose service
-docs/        setup guide, Livive banner, gameplay screenshot
-test/        Node test-runner checks for HUD contract and 3D assets
+docs/        setup guide, walkthrough, Livive banner, gameplay screenshot
+test/        Node test-runner checks for rules, search, tactics, UI and assets
 server.ts    Express + Vite middleware and Gemini TTS bake API
 ```
+
+## Rules scope and limitations
+
+The live game and search share one rules module. It implements standard piece
+movement, castling, queen-only promotion, check, checkmate and stalemate. It
+intentionally does **not** implement en passant, underpromotion, threefold
+repetition, the fifty-move rule, or insufficient-material draws; the live game
+already used these rules before this work, and they are documented rather than
+claimed as full standard-chess compatibility.
+
+## Benchmark results
+
+Headless results are saved in [benchmarks/results.md](benchmarks/results.md) and
+[benchmarks/results.json](benchmarks/results.json). Primary result: in 100 games
+between the preserved Classic opponent (B) and iterative-deepening search up to
+four plies with ordering and a bounded transposition table (E), B scored 11.0%
+(1 win, 20 draws, 79 losses); E scored 89.0%. Across 24 authored tactical
+fixtures, Deep and Classic scored 20/24 under strict expected-move matching
+(Deep led the held-out subset 7/8 vs 6/8 and fixed Quick's fork/skewer misses);
+remaining failures and fixture-strictness caveats are retained in the results
+document rather than hidden.
 
 ## License
 

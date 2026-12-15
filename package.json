@@ -12,7 +12,10 @@
     "lint": "tsc --noEmit",
     "start": "node server.ts",
     "preview": "vite preview",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:tactics": "node --test test/tactics.test.mjs",
+    "bench:smoke": "node scripts/bench.mjs smoke",
+    "bench:tournament": "node scripts/bench.mjs all --out benchmarks/results.json --md benchmarks/results.md"
   },
   "dependencies": {
     "@google/genai": "2.4.0",
