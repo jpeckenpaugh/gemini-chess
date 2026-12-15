@@ -6,9 +6,12 @@ import { wizardAudio } from './audioEngine.ts';
 import {
   generateLegalMoves,
   generateLegalMovesForSquare,
-  isInCheck
+  isInCheck,
+  makeMove,
+  moveToUci
 } from './chessRules.js';
 import { chooseClassicMove } from './chessClassic.js';
+import { AI_MODE_SEARCH_OPTIONS, DEFAULT_AI_MODE, isAIMode } from './aiModes.js';
 
 /** @type {any} */
 const THREE = THREE_NS;
@@ -1458,6 +1461,15 @@ export function initWizardChess() {
     let playerColor = 'w';   // 'w' | 'b' | 'spectator'
     let aiAutoPlay = true;
     let aiTimer = null;
+    let aiMode = DEFAULT_AI_MODE; // 'classic' | 'quick' | 'deep'
+    let aiPending = false;
+    let aiPendingRequest = null;
+    let aiRequestSeq = 0;
+    let aiGeneration = 0;
+    let aiWorker = null;
+    let aiWorkerUnavailable = false;
+    let aiInsight = null;
+    let aiInsightPanelOpen = false;
 
     // Multiplayer State
     let roomCode = null;
@@ -1698,6 +1710,8 @@ export function initWizardChess() {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      cancelAIPendingSearch('restore');
+      clearAIInsight();
       preMoveHighlightTask = null;
       activeMoveTweens.length = 0;
       clearCheckmateSequence();
@@ -1756,6 +1770,8 @@ export function initWizardChess() {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      cancelAIPendingSearch('reset');
+      clearAIInsight();
       preMoveHighlightTask = null;
       activeMoveTweens.length = 0;
       clearCheckmateSequence();
@@ -2058,6 +2074,14 @@ export function initWizardChess() {
         if (!legalForPiece.some((m) => m.r === toR && m.c === toC)) {
           return false;
         }
+      }
+
+      if (aiPending) {
+        cancelAIPendingSearch('position-changed');
+      }
+      if (aiTimer) {
+        clearTimeout(aiTimer);
+        aiTimer = null;
       }
 
       if (preMoveHighlightTask) {
@@ -2739,11 +2763,590 @@ export function initWizardChess() {
       };
     }
 
+    function colorName(color) {
+      return color === 'w' ? 'White' : 'Black';
+    }
+
+    function formatUciHuman(uci) {
+      if (typeof uci !== 'string') return '';
+      const match = /^([a-h][1-8])([a-h][1-8])([qrbnQRBN]?)$/.exec(uci);
+      if (!match) return uci;
+      return `${match[1]}-${match[2]}${match[3] ? match[3].toLowerCase() : ''}`;
+    }
+
+    function formatScoreForPanel(score) {
+      if (typeof score !== 'number' || !Number.isFinite(score)) return '—';
+      const sign = score > 0 ? '+' : '';
+      return `${sign}${score} cp`;
+    }
+
+    function clearAIInsight() {
+      aiInsight = null;
+      renderAIInsightPanel();
+    }
+
+    function setAIInsight(insight) {
+      aiInsight = insight;
+      renderAIInsightPanel();
+    }
+
+    function appendInsightLine(parent, text, className = '') {
+      const line = document.createElement('div');
+      if (className) line.className = className;
+      line.textContent = text;
+      parent.appendChild(line);
+      return line;
+    }
+
+    function renderAIInsightPanel() {
+      const panel = document.getElementById('ai-insight-panel');
+      const body = document.getElementById('ai-insight-body');
+      const toggleBtn = document.getElementById('btn-why-move');
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', aiInsightPanelOpen ? 'true' : 'false');
+        toggleBtn.classList.toggle('active', aiInsightPanelOpen);
+      }
+      if (!panel || !body) return;
+      panel.hidden = !aiInsightPanelOpen;
+      panel.classList.toggle('open', aiInsightPanelOpen);
+      body.replaceChildren();
+
+      if (!aiInsight) {
+        appendInsightLine(
+          body,
+          aiPending ? 'Search in progress…' : 'Make an AI move to see why.',
+          'ai-insight-empty'
+        );
+        return;
+      }
+
+      const insight = aiInsight;
+      const modeLabel =
+        insight.mode === 'classic'
+          ? 'Classic'
+          : insight.mode === 'quick'
+            ? 'Quick'
+            : insight.mode === 'deep'
+              ? 'Deep'
+              : String(insight.mode || 'AI');
+      const moveText = insight.moveUci
+        ? `${modeLabel} played ${formatUciHuman(insight.moveUci)}`
+        : `${modeLabel} — no move played`;
+      appendInsightLine(body, moveText, 'ai-insight-move');
+
+      if (insight.error) {
+        appendInsightLine(body, `Status: ${insight.error}`, 'ai-insight-error');
+      }
+
+      if (insight.explanation) {
+        appendInsightLine(body, insight.explanation, 'ai-insight-text');
+      }
+
+      if (typeof insight.nodes === 'number') {
+        if (typeof insight.score === 'number') {
+          const abortedBeforeDepth =
+            insight.completedDepth === 0 && insight.stopReason !== 'completed';
+          const scorePrefix = abortedBeforeDepth ? 'Static fallback score' : 'Score';
+          appendInsightLine(
+            body,
+            `${scorePrefix}: ${formatScoreForPanel(insight.score)} (${insight.scorePerspective}${
+              abortedBeforeDepth ? '' : `, exact at completed depth ${insight.completedDepth}`
+            })`,
+            'ai-insight-score'
+          );
+        }
+        const maxDepth = insight.maxDepth ?? '?';
+        appendInsightLine(
+          body,
+          `Depth: ${insight.completedDepth ?? 0}/${maxDepth} · nodes ${insight.nodes}${
+            typeof insight.cutoffs === 'number' ? ` · cutoffs ${insight.cutoffs}` : ''
+          }${typeof insight.cacheHits === 'number' ? ` · cache hits ${insight.cacheHits}` : ''}`,
+          'ai-insight-stats'
+        );
+      }
+
+      if (
+        typeof insight.nodes === 'number' &&
+        Array.isArray(insight.pvUcis) &&
+        insight.pvUcis.length > 0
+      ) {
+        const pvHuman = insight.pvUcis.map(formatUciHuman).join(' ');
+        appendInsightLine(
+          body,
+          `Predicted line (not a guarantee): ${pvHuman}`,
+          'ai-insight-pv'
+        );
+      }
+
+      if (insight.moveUci && !insight.explanation && insight.stopReason) {
+        const elapsed =
+          typeof insight.elapsedMs === 'number'
+            ? ` · ${Math.round(insight.elapsedMs)} ms`
+            : '';
+        appendInsightLine(
+          body,
+          `Search stopped: ${insight.stopReason}${elapsed}`,
+          'ai-insight-status'
+        );
+      }
+    }
+
+    function updateAIModeUI() {
+      for (const mode of ['classic', 'quick', 'deep']) {
+        const btn = document.getElementById(`btn-ai-${mode}`);
+        if (!btn) continue;
+        const active = aiMode === mode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+    }
+
+    function buildClassicAIInsight(chosen, pos, extra = {}) {
+      const piece = boardState[chosen.fromR]?.[chosen.fromC];
+      const target = boardState[chosen.toR]?.[chosen.toC];
+      const legal = generateLegalMoves(pos);
+      const matched =
+        legal.find(
+          (m) =>
+            m.fromR === chosen.fromR &&
+            m.fromC === chosen.fromC &&
+            m.toR === chosen.toR &&
+            m.toC === chosen.toC
+        ) || chosen;
+      const uci = moveToUci({
+        fromR: chosen.fromR,
+        fromC: chosen.fromC,
+        toR: chosen.toR,
+        toC: chosen.toC,
+        promotion: matched.promotion
+      });
+      const details = [];
+      if (target) {
+        details.push(
+          `Captures ${target.type} (~+${PIECE_VALUES[target.type] || 0} material).`
+        );
+      }
+      const centerDist =
+        Math.abs(3.5 - chosen.toR) + Math.abs(3.5 - chosen.toC);
+      const centerBonus = (7 - centerDist) * 8;
+      details.push(`Center control +${centerBonus}.`);
+      if (piece && piece.type === 'pawn') {
+        const advance =
+          piece.color === 'w' ? 6 - chosen.toR : chosen.toR - 1;
+        details.push(`Pawn advance ${advance} (+${advance * 12}).`);
+      }
+      try {
+        const nextPos = makeMove(pos, matched);
+        const oppColor = pos.turn === 'w' ? 'b' : 'w';
+        if (isInCheck(nextPos, oppColor)) {
+          details.push('Gives check (+45 pressure).');
+        }
+        const replies = generateLegalMoves(nextPos);
+        if (replies.some((m) => m.toR === chosen.toR && m.toC === chosen.toC)) {
+          details.push('Destination can be recaptured by the opponent.');
+        }
+      } catch (error) {
+        // Explanation is optional; never block a legal move.
+      }
+      let explanation = details.join(' ');
+      if (extra.error) {
+        explanation = `Classic fallback used (${extra.error}). ${explanation}`;
+      }
+      return {
+        mode: extra.mode || 'classic',
+        moveUci: uci,
+        score: null,
+        scorePerspective: `side to move (${colorName(pos.turn)})`,
+        depth: null,
+        completedDepth: null,
+        maxDepth: null,
+        nodes: null,
+        cutoffs: null,
+        cacheHits: null,
+        pvUcis: [uci],
+        stopReason: extra.stopReason || 'classic',
+        elapsedMs: typeof extra.elapsedMs === 'number' ? extra.elapsedMs : null,
+        error: extra.error || null,
+        explanation,
+        usedClassicFallback: Boolean(extra.error)
+      };
+    }
+
+    function buildSearchAIInsight(request, result, moveUciValue) {
+      const pvUcis = (Array.isArray(result.pv) ? result.pv : []).map(moveToUci);
+      return {
+        mode: request.mode,
+        moveUci: moveUciValue,
+        score: typeof result.score === 'number' ? result.score : null,
+        scorePerspective: `side to move (${colorName(request.color)})`,
+        searchPerspective: result.scorePerspective || 'side-to-move',
+        depth: typeof result.depth === 'number' ? result.depth : null,
+        completedDepth:
+          typeof result.completedDepth === 'number' ? result.completedDepth : null,
+        maxDepth: AI_MODE_SEARCH_OPTIONS[request.mode]?.maxDepth ?? null,
+        nodes: typeof result.nodes === 'number' ? result.nodes : null,
+        cutoffs: typeof result.cutoffs === 'number' ? result.cutoffs : null,
+        cacheHits:
+          typeof result.cacheHits === 'number' ? result.cacheHits : null,
+        pvUcis: pvUcis.length ? pvUcis : [moveUciValue],
+        stopReason: result.stopReason || 'completed',
+        elapsedMs:
+          typeof result.elapsedMs === 'number' ? result.elapsedMs : null,
+        error: null,
+        explanation: null,
+        usedClassicFallback: false
+      };
+    }
+
+    function cancelAIPendingSearch(reason = 'cancelled') {
+      const hadPending = aiPending || aiPendingRequest !== null;
+      aiGeneration += 1;
+      aiPending = false;
+      aiPendingRequest = null;
+      if (hadPending) terminateAIWorker();
+      if (aiInsightPanelOpen) renderAIInsightPanel();
+      return reason;
+    }
+
+    function isAIContextApplicable(pending) {
+      if (!pending) return false;
+      const aiColor = playerColor === 'w' ? 'b' : 'w';
+      return (
+        gameMode === 'single' &&
+        !gameOver &&
+        !isAnimatingMove &&
+        !scriptedGameActive &&
+        !wizardDemoActive &&
+        !preMoveHighlightTask &&
+        currentTurn === pending.color &&
+        currentTurn === aiColor
+      );
+    }
+
+    function isWorkerResultApplicable(pending) {
+      return (
+        Boolean(pending) &&
+        aiPending &&
+        aiPendingRequest === pending &&
+        pending.generation === aiGeneration &&
+        isAIContextApplicable(pending)
+      );
+    }
+
+    function fallbackToClassicAfterFailure(mode, reason) {
+      if (!isAIContextApplicable({ color: currentTurn })) {
+        return false;
+      }
+      const aiColor = playerColor === 'w' ? 'b' : 'w';
+      if (currentTurn !== aiColor) return false;
+      const pos = buildRulesPosition(boardState, currentTurn);
+      const chosen = chooseClassicMove(pos, { rng: Math.random });
+      if (!chosen) {
+        updateTurnUI();
+        setAIInsight({
+          mode,
+          moveUci: null,
+          score: null,
+          scorePerspective: `side to move (${colorName(currentTurn)})`,
+          depth: null,
+          completedDepth: null,
+          maxDepth: null,
+          nodes: null,
+          cutoffs: null,
+          cacheHits: null,
+          pvUcis: [],
+          stopReason: 'error',
+          elapsedMs: null,
+          error: reason,
+          explanation: null,
+          usedClassicFallback: false
+        });
+        return false;
+      }
+      const insight = buildClassicAIInsight(chosen, pos, {
+        mode,
+        stopReason: 'fallback',
+        error: reason,
+        elapsedMs: null
+      });
+      const ok = executeChessMove(
+        chosen.fromR,
+        chosen.fromC,
+        chosen.toR,
+        chosen.toC
+      );
+      if (ok) setAIInsight(insight);
+      else {
+        setAIInsight({
+          ...insight,
+          moveUci: null,
+          stopReason: 'error',
+          error: `${reason} (fallback move could not be executed)`
+        });
+      }
+      return ok;
+    }
+
+    function getAIWorker() {
+      if (aiWorkerUnavailable) return null;
+      if (typeof Worker === 'undefined') {
+        aiWorkerUnavailable = true;
+        return null;
+      }
+      if (aiWorker) return aiWorker;
+      try {
+        aiWorker = new Worker(new URL('./aiWorker.js', import.meta.url), { type: 'module' });
+        aiWorker.onmessage = handleAIWorkerMessage;
+        aiWorker.onerror = (event) => {
+          const message =
+            event && event.message ? event.message : 'worker runtime error';
+          handleAIWorkerFailure(message);
+        };
+        aiWorker.onmessageerror = () => {
+          handleAIWorkerFailure('worker message error');
+        };
+        return aiWorker;
+      } catch (error) {
+        aiWorker = null;
+        aiWorkerUnavailable = true;
+        return null;
+      }
+    }
+
+    function terminateAIWorker() {
+      if (aiWorker) {
+        try {
+          aiWorker.terminate();
+        } catch (error) {
+          // Worker may already be terminated.
+        }
+        aiWorker = null;
+      }
+    }
+
+    function handleAIWorkerMessage(event) {
+      const data = event && Object.prototype.hasOwnProperty.call(event, 'data')
+        ? event.data
+        : null;
+      if (!data || typeof data !== 'object') return;
+      const pending = aiPendingRequest;
+      if (!pending || data.id !== pending.id) return;
+      if (pending.generation !== aiGeneration) return;
+      const applicable = isWorkerResultApplicable(pending);
+      const wasPending = aiPending;
+      aiPending = false;
+      if (aiPendingRequest === pending) aiPendingRequest = null;
+      if (!applicable || !wasPending) return;
+
+      if (data.type === 'error') {
+        terminateAIWorker();
+        const message =
+          typeof data.error === 'string' && data.error
+            ? data.error
+            : 'search failed';
+        fallbackToClassicAfterFailure(
+          pending.mode,
+          `Search worker error: ${message}; used Classic fallback.`
+        );
+        return;
+      }
+
+      const result = data.type === 'result' ? data.result : null;
+      if (!result || typeof result !== 'object') {
+        terminateAIWorker();
+        fallbackToClassicAfterFailure(
+          pending.mode,
+          'Search worker returned an invalid response; used Classic fallback.'
+        );
+        return;
+      }
+
+      if (!result.move) {
+        setAIInsight({
+          mode: pending.mode,
+          moveUci: null,
+          score: typeof result.score === 'number' ? result.score : null,
+          scorePerspective: `side to move (${colorName(pending.color)})`,
+          depth: typeof result.depth === 'number' ? result.depth : null,
+          completedDepth:
+            typeof result.completedDepth === 'number'
+              ? result.completedDepth
+              : null,
+          maxDepth: AI_MODE_SEARCH_OPTIONS[pending.mode]?.maxDepth ?? null,
+          nodes: typeof result.nodes === 'number' ? result.nodes : null,
+          cutoffs: typeof result.cutoffs === 'number' ? result.cutoffs : null,
+          cacheHits:
+            typeof result.cacheHits === 'number' ? result.cacheHits : null,
+          pvUcis: [],
+          stopReason: result.stopReason || 'terminal',
+          elapsedMs:
+            typeof result.elapsedMs === 'number' ? result.elapsedMs : null,
+          error: null,
+          explanation: result.terminal
+            ? `No legal moves (${result.terminal.type || result.stopReason || 'terminal'}).`
+            : 'No legal move found for this position.',
+          usedClassicFallback: false
+        });
+        updateTurnUI();
+        return;
+      }
+
+      const livePos = buildRulesPosition(boardState, currentTurn);
+      const legalMoves = generateLegalMoves(livePos);
+      const returned = result.move;
+      const matched = legalMoves.find(
+        (m) =>
+          m.fromR === returned.fromR &&
+          m.fromC === returned.fromC &&
+          m.toR === returned.toR &&
+          m.toC === returned.toC &&
+          (m.promotion || null) === (returned.promotion || null)
+      );
+      if (!matched) {
+        fallbackToClassicAfterFailure(
+          pending.mode,
+          'Search returned an illegal move; used Classic fallback.'
+        );
+        return;
+      }
+
+      const insight = buildSearchAIInsight(
+        pending,
+        result,
+        moveToUci(matched)
+      );
+      const moved = executeChessMove(
+        matched.fromR,
+        matched.fromC,
+        matched.toR,
+        matched.toC
+      );
+      if (moved) {
+        setAIInsight(insight);
+      } else {
+        setAIInsight({
+          ...insight,
+          moveUci: null,
+          stopReason: 'error',
+          error: 'Search move could not be executed on the live board.'
+        });
+      }
+    }
+
+    function handleAIWorkerFailure(message) {
+      const pending = aiPendingRequest;
+      terminateAIWorker();
+      if (!pending) return;
+      aiGeneration += 1;
+      aiPending = false;
+      aiPendingRequest = null;
+      if (!isAIContextApplicable(pending)) return;
+      fallbackToClassicAfterFailure(
+        pending.mode,
+        `Search worker failed (${message}); used Classic fallback.`
+      );
+    }
+
+    function disposeAI() {
+      if (aiTimer) {
+        clearTimeout(aiTimer);
+        aiTimer = null;
+      }
+      cancelAIPendingSearch('dispose');
+      terminateAIWorker();
+      aiWorkerUnavailable = false;
+      return true;
+    }
+
+    function setAIMode(mode) {
+      if (!isAIMode(mode)) return aiMode;
+      if (aiMode === mode) {
+        updateAIModeUI();
+        return aiMode;
+      }
+      aiMode = mode;
+      updateAIModeUI();
+      cancelAIPendingSearch('mode-change');
+      maybeScheduleAIMove();
+      return aiMode;
+    }
+
+    function getAIMode() {
+      return aiMode;
+    }
+
     function triggerAIMoveNow(rng = Math.random) {
       if (isAnimatingMove || gameOver) return false;
-      const chosen = chooseSmartAIMove(currentTurn, rng);
-      if (!chosen) return false;
-      return executeChessMove(chosen.fromR, chosen.fromC, chosen.toR, chosen.toC);
+
+      if (aiMode === 'classic') {
+        const pos = buildRulesPosition(boardState, currentTurn);
+        const startedAt =
+          typeof performance !== 'undefined' && typeof performance.now === 'function'
+            ? performance.now()
+            : Date.now();
+        const chosen = chooseSmartAIMove(currentTurn, rng);
+        if (!chosen) return false;
+        const elapsed =
+          (typeof performance !== 'undefined' && typeof performance.now === 'function'
+            ? performance.now()
+            : Date.now()) - startedAt;
+        const insight = buildClassicAIInsight(chosen, pos, {
+          mode: 'classic',
+          stopReason: 'classic',
+          elapsedMs: elapsed
+        });
+        const ok = executeChessMove(chosen.fromR, chosen.fromC, chosen.toR, chosen.toC);
+        if (ok) setAIInsight(insight);
+        return ok;
+      }
+
+      if (
+        gameMode !== 'single' ||
+        scriptedGameActive ||
+        wizardDemoActive ||
+        preMoveHighlightTask
+      ) {
+        return false;
+      }
+      if (aiPending) return true;
+
+      const options = AI_MODE_SEARCH_OPTIONS[aiMode];
+      if (!options) return false;
+      const worker = getAIWorker();
+      if (!worker) {
+        return fallbackToClassicAfterFailure(
+          aiMode,
+          'Web Worker unavailable; used Classic fallback.'
+        );
+      }
+
+      const request = {
+        id: ++aiRequestSeq,
+        generation: ++aiGeneration,
+        mode: aiMode,
+        color: currentTurn,
+        position: buildRulesPosition(boardState, currentTurn)
+      };
+      aiPending = true;
+      aiPendingRequest = request;
+      try {
+        worker.postMessage({
+          id: request.id,
+          position: request.position,
+          options
+        });
+      } catch (error) {
+        aiPending = false;
+        if (aiPendingRequest === request) aiPendingRequest = null;
+        terminateAIWorker();
+        aiGeneration += 1;
+        return fallbackToClassicAfterFailure(
+          request.mode,
+          'Worker could not start search; used Classic fallback.'
+        );
+      }
+      if (aiInsightPanelOpen) renderAIInsightPanel();
+      return true;
     }
 
     function maybeScheduleAIMove() {
@@ -2751,6 +3354,7 @@ export function initWizardChess() {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      if (aiPending) return;
       if (wizardDemoActive) return;
       if (gameOver || isAnimatingMove || preMoveHighlightTask) return;
       if (scriptedGameActive) return;
@@ -2761,7 +3365,9 @@ export function initWizardChess() {
         aiTimer = setTimeout(() => {
           aiTimer = null;
           if (
+            !aiPending &&
             !scriptedGameActive &&
+            !wizardDemoActive &&
             gameMode === 'single' &&
             currentTurn === aiColor &&
             !isAnimatingMove &&
@@ -2851,6 +3457,7 @@ export function initWizardChess() {
       if (gameOver) {
         resetChessBoard(true, true);
       }
+      cancelAIPendingSearch('demo-start');
       wizardDemoActive = true;
       if (aiTimer) {
         clearTimeout(aiTimer);
@@ -2938,6 +3545,7 @@ export function initWizardChess() {
     }
 
     function stopWizardDemo(reason = "api", resumeAI = true) {
+      cancelAIPendingSearch('demo-stop');
       wizardDemoActive = false;
       if (wizardDemoTimer) {
         window.clearTimeout(wizardDemoTimer);
@@ -3267,6 +3875,7 @@ export function initWizardChess() {
         clearTimeout(aiTimer);
         aiTimer = null;
       }
+      cancelAIPendingSearch('script-forward');
 
       // Determine whether the next scripted move is still valid on the current board
       let nextMove = null;
@@ -3525,6 +4134,7 @@ export function initWizardChess() {
     }
 
     function triggerCheckmateSequence(defeatedColor = currentTurn, winnerColor = null) {
+      cancelAIPendingSearch('replay');
       const actualWinner = winnerColor || (defeatedColor === 'w' ? 'b' : 'w');
 
       // Find the defeated King on the board
@@ -3789,6 +4399,7 @@ export function initWizardChess() {
 
       if (legalMoves.length === 0) {
         gameOver = true;
+        if (aiPending) cancelAIPendingSearch('game-over');
         if (inCheck) {
           const winner = currentTurn === 'w' ? 'Black' : 'White';
           turnText.textContent = `Checkmate — ${winner} Wins`;
@@ -3857,9 +4468,16 @@ export function initWizardChess() {
       if (moveDist > 6) return;
       if (isAnimatingMove || gameOver) return;
 
-      // Enforce turn ownership in Multiplayer, and in Single Player only block while AI auto-move timer is actively pending
+      // Enforce turn ownership in Multiplayer, and in Single Player block while AI auto-move timer or worker search is pending
       if (gameMode === 'multi' && currentTurn !== playerColor) return;
-      if (!scriptedGameActive && gameMode === 'single' && currentTurn !== playerColor && aiTimer !== null) return;
+      if (
+        !scriptedGameActive &&
+        gameMode === 'single' &&
+        currentTurn !== playerColor &&
+        (aiTimer !== null || aiPending)
+      ) {
+        return;
+      }
 
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
@@ -4039,6 +4657,11 @@ export function initWizardChess() {
     }
 
     function stopMultiplayerSync() {
+      cancelAIPendingSearch('multiplayer-change');
+      if (aiTimer) {
+        clearTimeout(aiTimer);
+        aiTimer = null;
+      }
       if (roomEventSource) {
         roomEventSource.close();
         roomEventSource = null;
@@ -4365,6 +4988,18 @@ export function initWizardChess() {
       triggerAIMoveNow();
     });
 
+    for (const mode of ['classic', 'quick', 'deep']) {
+      document.getElementById(`btn-ai-${mode}`)?.addEventListener('click', () => {
+        setAIMode(mode);
+      });
+    }
+    document.getElementById('btn-why-move')?.addEventListener('click', () => {
+      aiInsightPanelOpen = !aiInsightPanelOpen;
+      renderAIInsightPanel();
+    });
+    updateAIModeUI();
+    renderAIInsightPanel();
+
     document.getElementById('btn-side-toggle')?.addEventListener('click', () => {
       if (gameMode !== 'single') return;
       playerColor = playerColor === 'w' ? 'b' : 'w';
@@ -4556,6 +5191,13 @@ export function initWizardChess() {
       },
       executeChessMove,
       triggerAIMoveNow,
+      setAIMode,
+      getAIMode,
+      getAIInsight: () =>
+        aiInsight
+          ? { ...aiInsight, pvUcis: [...(aiInsight.pvUcis || [])] }
+          : null,
+      disposeAI,
       resetChessBoard,
       openLobbyModal,
       closeLobbyModal,
@@ -4596,6 +5238,8 @@ export function initWizardChess() {
           clearTimeout(aiTimer);
           aiTimer = null;
         }
+        cancelAIPendingSearch('custom-scenario');
+        clearAIInsight();
         activeMoveTweens.length = 0;
         isAnimatingMove = false;
         gameOver = false;
@@ -4635,6 +5279,11 @@ export function initWizardChess() {
       },
       getState: () => ({
         gameMode,
+        aiMode,
+        aiPending,
+        aiInsight: aiInsight
+          ? { ...aiInsight, pvUcis: [...(aiInsight.pvUcis || [])] }
+          : null,
         scriptedGameActive,
         scriptDeviated,
         scriptMovesCount: scriptMoves.length,

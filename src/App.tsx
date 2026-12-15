@@ -24,9 +24,21 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (initializedRef.current) return;
-    initializedRef.current = true;
-    initWizardChess();
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      initWizardChess();
+    }
+    const win = window as unknown as { wizardChess?: { disposeAI?: () => void } };
+    const handlePageHide = () => {
+      win.wizardChess?.disposeAI?.();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      win.wizardChess?.disposeAI?.();
+    };
   }, []);
 
   const handleToggleMute = () => {
@@ -103,6 +115,44 @@ export default function App() {
             <span className="turn-dot" id="turn-dot"></span>
             <span id="turn-text">White to Move</span>
             <span className="mode-badge" id="mode-badge">Playing as White</span>
+          </div>
+          <div
+            id="ai-mode-bar"
+            className="ai-mode-bar"
+            role="group"
+            aria-label="AI opponent strength"
+            title="Choose the opponent AI: Classic heuristic, Quick 2-ply search, or Deep 4-ply search"
+          >
+            <button
+              type="button"
+              className="ai-mode-btn active"
+              id="btn-ai-classic"
+              aria-pressed="true"
+              aria-label="Classic AI opponent (original heuristic)"
+              title="Classic — original one-ply heuristic opponent (default)"
+            >
+              Classic
+            </button>
+            <button
+              type="button"
+              className="ai-mode-btn"
+              id="btn-ai-quick"
+              aria-pressed="false"
+              aria-label="Quick AI opponent (two-ply search)"
+              title="Quick — two-ply alpha-beta search in a Web Worker"
+            >
+              Quick
+            </button>
+            <button
+              type="button"
+              className="ai-mode-btn"
+              id="btn-ai-deep"
+              aria-pressed="false"
+              aria-label="Deep AI opponent (iterative search up to four plies)"
+              title="Deep — iterative deepening up to four plies with caching"
+            >
+              Deep
+            </button>
           </div>
           <button
             type="button"
@@ -203,6 +253,17 @@ export default function App() {
           >
             New Game
           </button>
+          <button
+            type="button"
+            className="hud-btn"
+            id="btn-why-move"
+            aria-controls="ai-insight-panel"
+            aria-expanded="false"
+            title="Show or hide why the AI chose its last move"
+            onClick={() => setMobileSheetOpen(false)}
+          >
+            Why this move?
+          </button>
 
           <div className="hud-divider" aria-hidden="true"></div>
           <div className="mobile-sheet-section-label">
@@ -263,6 +324,21 @@ export default function App() {
         </div>
         <div className="captured-pill" id="captured-tray"></div>
       </div>
+
+      <aside
+        id="ai-insight-panel"
+        className="ai-insight-panel"
+        aria-label="AI move explanation"
+        hidden
+      >
+        <div className="ai-insight-header">
+          <span className="ai-insight-title">Why this move?</span>
+          <span className="ai-insight-hint">Search explanation</span>
+        </div>
+        <div id="ai-insight-body" className="ai-insight-body" aria-live="polite">
+          <div className="ai-insight-empty">Make an AI move to see why.</div>
+        </div>
+      </aside>
 
       <div id="checkmate-overlay" role="status" aria-live="polite">
         <div className="checkmate-banner">
