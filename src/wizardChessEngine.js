@@ -3,6 +3,12 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { wizardAudio } from './audioEngine.ts';
+import {
+  generateLegalMoves,
+  generateLegalMovesForSquare,
+  isInCheck
+} from './chessRules.js';
+import { chooseClassicMove } from './chessClassic.js';
 
 /** @type {any} */
 const THREE = THREE_NS;
@@ -1862,123 +1868,79 @@ export function initWizardChess() {
       return moves;
     }
 
+    const RULES_PIECE_CHAR = {
+      pawn: 'p',
+      rook: 'r',
+      knight: 'n',
+      bishop: 'b',
+      queen: 'q',
+      king: 'k'
+    };
+
+    function enginePieceToRulesChar(piece) {
+      if (!piece) return null;
+      const base = RULES_PIECE_CHAR[piece.type];
+      if (!base) return null;
+      return piece.color === 'w' ? base.toUpperCase() : base;
+    }
+
+    function buildRulesPosition(board, turn) {
+      const rulesBoard = Array.from({ length: 8 }, (_, r) =>
+        Array.from({ length: 8 }, (_, c) => enginePieceToRulesChar(board[r]?.[c] || null))
+      );
+      const unmovedAt = (r, c, type, color) => {
+        const p = board[r]?.[c];
+        return Boolean(p && p.type === type && p.color === color && !p.hasMoved);
+      };
+      let castling = '';
+      if (unmovedAt(7, 4, 'king', 'w')) {
+        if (unmovedAt(7, 7, 'rook', 'w')) castling += 'K';
+        if (unmovedAt(7, 0, 'rook', 'w')) castling += 'Q';
+      }
+      if (unmovedAt(0, 4, 'king', 'b')) {
+        if (unmovedAt(0, 7, 'rook', 'b')) castling += 'k';
+        if (unmovedAt(0, 0, 'rook', 'b')) castling += 'q';
+      }
+      return {
+        board: rulesBoard,
+        turn: turn === 'b' ? 'b' : 'w',
+        castling,
+        ep: null,
+        halfmove: 0,
+        fullmove: 1
+      };
+    }
+
+    function rulesMoveToPieceMove(m) {
+      const out = { r: m.toR, c: m.toC, capture: Boolean(m.capture) };
+      if (m.castle === 'k' || m.castle === 'q') {
+        out.castle = m.castle;
+        out.rookFromC = m.castle === 'k' ? 7 : 0;
+        out.rookToC = m.castle === 'k' ? 5 : 3;
+      }
+      return out;
+    }
+
     function isKingInCheck(color, board = boardState) {
-      let kingR = -1;
-      let kingC = -1;
-      for (let r = 0; r < 8; r++) {
-        for (let c = 0; c < 8; c++) {
-          const p = board[r][c];
-          if (p && p.color === color && p.type === 'king') {
-            kingR = r;
-            kingC = c;
-            break;
-          }
-        }
-      }
-      if (kingR === -1) return true;
-      const oppColor = color === 'w' ? 'b' : 'w';
-      for (let r = 0; r < 8; r++) {
-        for (let c = 0; c < 8; c++) {
-          const p = board[r][c];
-          if (p && p.color === oppColor) {
-            const oppMoves = getPseudoMovesForPiece(r, c, board);
-            if (oppMoves.some((m) => m.r === kingR && m.c === kingC)) {
-              return true;
-            }
-          }
-        }
-      }
-      return false;
+      return isInCheck(buildRulesPosition(board, color), color);
     }
 
     function getLegalMovesForPiece(r, c) {
-      const piece = boardState[r][c];
+      const piece = boardState[r]?.[c];
       if (!piece) return [];
-      const pseudo = getPseudoMovesForPiece(r, c, boardState);
-      const legal = [];
-      for (const m of pseudo) {
-        const savedTarget = boardState[m.r][m.c];
-        boardState[m.r][m.c] = piece;
-        boardState[r][c] = null;
-        const inCheck = isKingInCheck(piece.color, boardState);
-        boardState[r][c] = piece;
-        boardState[m.r][m.c] = savedTarget;
-        if (!inCheck) legal.push(m);
-      }
-
-      // Castling (Kingside O-O to c=6, Queenside O-O-O to c=2)
-      const homeRow = piece.color === 'w' ? 7 : 0;
-      if (
-        piece.type === 'king' &&
-        !piece.hasMoved &&
-        r === homeRow &&
-        c === 4 &&
-        !isKingInCheck(piece.color, boardState)
-      ) {
-        // Kingside (O-O: King e->g [4->6], Rook h->f [7->5])
-        const kRook = boardState[homeRow][7];
-        if (
-          kRook &&
-          kRook.type === 'rook' &&
-          kRook.color === piece.color &&
-          !kRook.hasMoved &&
-          !boardState[homeRow][5] &&
-          !boardState[homeRow][6]
-        ) {
-          boardState[homeRow][5] = piece;
-          boardState[homeRow][4] = null;
-          const checkF = isKingInCheck(piece.color, boardState);
-          boardState[homeRow][6] = piece;
-          boardState[homeRow][5] = null;
-          const checkG = isKingInCheck(piece.color, boardState);
-          boardState[homeRow][4] = piece;
-          boardState[homeRow][6] = null;
-          if (!checkF && !checkG) {
-            legal.push({ r: homeRow, c: 6, capture: false, castle: 'k', rookFromC: 7, rookToC: 5 });
-          }
-        }
-        // Queenside (O-O-O: King e->c [4->2], Rook a->d [0->3])
-        const qRook = boardState[homeRow][0];
-        if (
-          qRook &&
-          qRook.type === 'rook' &&
-          qRook.color === piece.color &&
-          !qRook.hasMoved &&
-          !boardState[homeRow][1] &&
-          !boardState[homeRow][2] &&
-          !boardState[homeRow][3]
-        ) {
-          boardState[homeRow][3] = piece;
-          boardState[homeRow][4] = null;
-          const checkD = isKingInCheck(piece.color, boardState);
-          boardState[homeRow][2] = piece;
-          boardState[homeRow][3] = null;
-          const checkC = isKingInCheck(piece.color, boardState);
-          boardState[homeRow][4] = piece;
-          boardState[homeRow][2] = null;
-          if (!checkD && !checkC) {
-            legal.push({ r: homeRow, c: 2, capture: false, castle: 'q', rookFromC: 0, rookToC: 3 });
-          }
-        }
-      }
-
-      return legal;
+      const pos = buildRulesPosition(boardState, piece.color);
+      return generateLegalMovesForSquare(pos, r, c).map(rulesMoveToPieceMove);
     }
 
     function getAllLegalMoves(color) {
-      const all = [];
-      for (let r = 0; r < 8; r++) {
-        for (let c = 0; c < 8; c++) {
-          const p = boardState[r][c];
-          if (p && p.color === color) {
-            const moves = getLegalMovesForPiece(r, c);
-            for (const m of moves) {
-              all.push({ fromR: r, fromC: c, toR: m.r, toC: m.c, capture: m.capture });
-            }
-          }
-        }
-      }
-      return all;
+      const pos = buildRulesPosition(boardState, color);
+      return generateLegalMoves(pos).map((m) => ({
+        fromR: m.fromR,
+        fromC: m.fromC,
+        toR: m.toR,
+        toC: m.toC,
+        capture: Boolean(m.capture)
+      }));
     }
 
     // =========================================================================
@@ -2764,73 +2726,22 @@ export function initWizardChess() {
     // =========================================================================
     // Single-Player Tactical AI (Auto-Plays Opponent Turn + Manual AI Button)
     // =========================================================================
-    function chooseSmartAIMove(color) {
-      const legalMoves = getAllLegalMoves(color);
-      if (legalMoves.length === 0) return null;
-
-      let bestScore = -Infinity;
-      let bestCandidates = [];
-
-      for (const m of legalMoves) {
-        const piece = boardState[m.fromR][m.fromC];
-        const target = boardState[m.toR][m.toC];
-        let score = 0;
-
-        // Material gain on capture
-        if (target) {
-          score += PIECE_VALUES[target.type] * 1.15 - PIECE_VALUES[piece.type] * 0.08;
-        }
-
-        // Center control bonus
-        const centerDist = Math.abs(3.5 - m.toR) + Math.abs(3.5 - m.toC);
-        score += (7 - centerDist) * 8;
-
-        // Pawn advancement bonus
-        if (piece.type === 'pawn') {
-          const advance = color === 'w' ? (6 - m.toR) : (m.toR - 1);
-          score += advance * 12;
-        }
-
-        // Simulate move to check if destination is hanging or gives check
-        boardState[m.toR][m.toC] = piece;
-        boardState[m.fromR][m.fromC] = null;
-        const oppColor = color === 'w' ? 'b' : 'w';
-        if (isKingInCheck(oppColor, boardState)) {
-          score += 45;
-        }
-        // Check if opponent can recapture on destination square
-        for (let rr = 0; rr < 8; rr++) {
-          for (let cc = 0; cc < 8; cc++) {
-            const opp = boardState[rr][cc];
-            if (opp && opp.color === oppColor) {
-              const oppMoves = getPseudoMovesForPiece(rr, cc, boardState);
-              if (oppMoves.some((om) => om.r === m.toR && om.c === m.toC)) {
-                score -= PIECE_VALUES[piece.type] * 0.75;
-                break;
-              }
-            }
-          }
-        }
-        boardState[m.fromR][m.fromC] = piece;
-        boardState[m.toR][m.toC] = target;
-
-        // Small jitter so AI varies openings
-        score += (Math.random() - 0.5) * 14;
-
-        if (score > bestScore + 1) {
-          bestScore = score;
-          bestCandidates = [m];
-        } else if (Math.abs(score - bestScore) <= 1) {
-          bestCandidates.push(m);
-        }
-      }
-
-      return bestCandidates[Math.floor(Math.random() * bestCandidates.length)] || legalMoves[0];
+    function chooseSmartAIMove(color, rng = Math.random) {
+      const pos = buildRulesPosition(boardState, color);
+      const chosen = chooseClassicMove(pos, { rng });
+      if (!chosen) return null;
+      return {
+        fromR: chosen.fromR,
+        fromC: chosen.fromC,
+        toR: chosen.toR,
+        toC: chosen.toC,
+        capture: Boolean(chosen.capture)
+      };
     }
 
-    function triggerAIMoveNow() {
+    function triggerAIMoveNow(rng = Math.random) {
       if (isAnimatingMove || gameOver) return false;
-      const chosen = chooseSmartAIMove(currentTurn);
+      const chosen = chooseSmartAIMove(currentTurn, rng);
       if (!chosen) return false;
       return executeChessMove(chosen.fromR, chosen.fromC, chosen.toR, chosen.toC);
     }
